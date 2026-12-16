@@ -11,6 +11,21 @@ import { initUI } from './ui.js'
 
 const canvas = document.getElementById('canvas')
 
+// Bail out with a readable message when the browser can't do 3D
+function hasWebGL() {
+  try {
+    const c = document.createElement('canvas')
+    return !!(c.getContext('webgl2') || c.getContext('webgl'))
+  } catch { return false }
+}
+if (!hasWebGL()) {
+  const msg = document.getElementById('no-webgl')
+  if (msg) msg.style.display = 'flex'
+  document.getElementById('sidebar')?.style.setProperty('display', 'none')
+  document.getElementById('panel-toggle')?.style.setProperty('display', 'none')
+  throw new Error('WebGL is not available')
+}
+
 const renderer = new THREE.WebGLRenderer({
   canvas,
   antialias: true,
@@ -78,7 +93,6 @@ const params = {
   connectionsEnabled: true,
   connectionDist: 8,
   lineOpacity: 0.85,
-  lineWidth: 0.5,
   driftEnabled: true,
   driftSpeed: 0.08,
   driftAmp: 1.2,
@@ -116,7 +130,14 @@ for (const key of SHAREABLE) {
   const raw = urlP.get(key)
   if (BOOL_PARAMS.has(key))    params[key] = raw === 'true'
   else if (STRING_PARAMS.has(key)) params[key] = raw
-  else { const v = parseFloat(raw); if (!isNaN(v)) params[key] = v }
+  else {
+    let v = parseFloat(raw)
+    if (isNaN(v)) continue
+    // Clamp to the slider's range so a hand-edited link can't hang the page
+    const el = document.getElementById(key)
+    if (el && el.type === 'range') v = Math.min(parseFloat(el.max), Math.max(parseFloat(el.min), v))
+    params[key] = v
+  }
 }
 
 // Apply theme-dependent renderer settings if loaded from URL
@@ -159,8 +180,26 @@ let gravityActive = false
 const gravityPlane     = new THREE.Plane()
 const gravityIntersect = new THREE.Vector3()
 
-canvas.addEventListener('mousedown', e => { if (e.button === 0) gravityActive = true })
-canvas.addEventListener('mouseup',   e => { if (e.button === 0) { gravityActive = false; cloud.gravityTarget = null } })
+// Shift + left-drag pulls points toward the cursor. Plain left-drag only orbits.
+// Capture phase on window runs before OrbitControls' own pointerdown handler,
+// so orbiting can be switched off for the duration of the pull.
+let downX = 0, downY = 0
+window.addEventListener('pointerdown', e => {
+  if (e.target !== canvas) return
+  downX = e.clientX; downY = e.clientY
+  if (e.button === 0 && e.shiftKey) {
+    gravityActive = true
+    controls.enabled = false
+  }
+}, true)
+function endGravity() {
+  if (!gravityActive) return
+  gravityActive = false
+  cloud.gravityTarget = null
+  controls.enabled = true
+}
+window.addEventListener('pointerup', endGravity)
+window.addEventListener('pointercancel', endGravity)
 
 function updateGravityTarget() {
   if (!gravityActive) return
@@ -178,7 +217,8 @@ function updateGravityTarget() {
 
 canvas.addEventListener('click', e => {
   if (!cloud.pointsMesh) return
-  // Only explode on quick clicks (not after drag)
+  // Only explode on a real click, not at the end of an orbit drag or a pull
+  if (e.shiftKey || Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return
   const rect = canvas.getBoundingClientRect()
   const clickMouse = new THREE.Vector2(
     ((e.clientX - rect.left) / rect.width)  * 2 - 1,
@@ -220,23 +260,38 @@ function resize() {
   camera.aspect = w / h
   camera.updateProjectionMatrix()
   // Sync ortho frustum to match current view distance
-  const dist = orthoCamera.position.length()
+  const dist = orthoCamera.position.distanceTo(controls.target)
   const halfH = Math.tan(THREE.MathUtils.degToRad(30)) * dist
   const halfW = halfH * (w / h)
   orthoCamera.left   = -halfW; orthoCamera.right  = halfW
   orthoCamera.top    =  halfH; orthoCamera.bottom = -halfH
   orthoCamera.updateProjectionMatrix()
   // Keep shader size-attenuation in sync with physical canvas height
-  cloud.setRendererScale(renderer.domElement.height / 2)
+  updatePointScale()
   composer.setSize(w, h)
   bloomPass.resolution.set(w, h)
 }
 
+// Point size follows ortho zoom (the shader only knows camera distance)
+function updatePointScale() {
+  const zoom = useOrtho ? orthoCamera.zoom : 1
+  cloud.setRendererScale(renderer.domElement.height / 2 * zoom)
+}
+
 function toggleOrtho() {
   useOrtho = !useOrtho
+  if (useOrtho) {
+    orthoCamera.position.copy(camera.position)
+    orthoCamera.quaternion.copy(camera.quaternion)
+    orthoCamera.zoom = 1
+    orthoCamera.updateProjectionMatrix()
+  } else {
+    // Carry the ortho view back, turning ortho zoom into camera distance
+    const offset = orthoCamera.position.clone().sub(controls.target).divideScalar(orthoCamera.zoom || 1)
+    camera.position.copy(controls.target).add(offset)
+    camera.quaternion.copy(orthoCamera.quaternion)
+  }
   activeCamera = useOrtho ? orthoCamera : camera
-  orthoCamera.position.copy(camera.position)
-  orthoCamera.quaternion.copy(camera.quaternion)
   controls.object = activeCamera
   controls.update()
   const btn = document.getElementById('btn-ortho')
@@ -258,20 +313,20 @@ function rebuildCloud() {
   cloud.dispose()
   cloud = new PointCloud(scene, params)
   cloud.group.rotation.y = prevRotY
-  cloud.setRendererScale(renderer.domElement.height / 2)
+  updatePointScale()
   updateStats()
 }
 
 function updateStats() {
   const s = cloud.stats
   document.getElementById('stat-points').textContent = s.points
-  document.getElementById('stat-edges').textContent  = s.edges
+  document.getElementById('stat-edges').textContent  = cloud.edgesCapped ? `${s.edges} MAX` : s.edges
   document.getElementById('stat-seed').textContent   = params.seed
 }
 
 // ─── UI ───────────────────────────────────────────────────────────────────
 
-initUI(params, {
+const ui = initUI(params, {
   onRebuild: rebuildCloud,
   onParamChange: (key, value) => {
     params[key] = value
@@ -286,10 +341,30 @@ initUI(params, {
     updateStats()
   },
   onScreenshot: () => {
-    renderer.render(scene, activeCamera)
+    // Render exactly what's on screen (bloom included), then copy to a 2D canvas
+    renderPass.camera = activeCamera
+    if (bloomEnabled) composer.render()
+    else renderer.render(scene, activeCamera)
+    const out = document.createElement('canvas')
+    out.width  = canvas.width
+    out.height = canvas.height
+    const ctx = out.getContext('2d')
+    ctx.drawImage(canvas, 0, 0)
+    // Bake in the scanline overlay when it's on (mirrors #crt-overlay CSS)
+    if (document.getElementById('crt-overlay')?.classList.contains('crt-active')) {
+      const px = out.height / canvas.clientHeight   // device pixels per CSS pixel
+      ctx.fillStyle = 'rgba(0,0,0,0.18)'
+      for (let y = 3 * px; y < out.height; y += 4 * px) ctx.fillRect(0, y, out.width, px)
+      const cx = out.width / 2, cy = out.height / 2
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.hypot(cx, cy))
+      g.addColorStop(0.55, 'rgba(0,0,0,0)')
+      g.addColorStop(1, 'rgba(0,0,0,0.55)')
+      ctx.fillStyle = g
+      ctx.fillRect(0, 0, out.width, out.height)
+    }
     const link = document.createElement('a')
     link.download = `pcs_${params.seed}_${Date.now()}.png`
-    link.href = canvas.toDataURL('image/png')
+    link.href = out.toDataURL('image/png')
     link.click()
   },
   onExportPLY: () => {
@@ -442,8 +517,8 @@ function loadPreset(snap) {
   renderer.setClearColor(theme.bg, 1)
   scene.fog.color.setHex(theme.fog)
   rebuildCloud()
-  // Re-sync all UI sliders/toggles
-  syncUIFromParams()
+  // Re-sync every slider, toggle, button group and panel
+  ui.sync()
 }
 
 function deletePreset(index) {
@@ -481,43 +556,20 @@ function renderPresets() {
   })
 }
 
-// Sync UI elements from current params (for preset load)
-function syncUIFromParams() {
-  const ids = {
-    pointCount: 0, cloudRadius: 0, noiseScale: 2, noiseStrength: 2,
-    pointSize: 1, connectionDist: 1, lineOpacity: 2, lineWidth: 2,
-    driftSpeed: 3, driftAmp: 1, spinSpeed: 2, galaxyArms: 0, terrainStrata: 0,
-    hueRange: 0, hueOffset: 0,
-  }
-  for (const [id, dec] of Object.entries(ids)) {
-    const el = document.getElementById(id)
-    const val = document.getElementById(id + '-val')
-    if (el) el.value = params[id]
-    if (val) val.textContent = Number(params[id]).toFixed(dec) + (id.startsWith('hue') ? '°' : '')
-  }
-  const seedEl = document.getElementById('seedInput')
-  if (seedEl) seedEl.value = params.seed
-  // Sync toggles
-  ;[['connectionsEnabled','connections-toggle-text'],['driftEnabled','drift-toggle-text'],['autoSpin','autoSpin-text']].forEach(([id, txtId]) => {
-    const el = document.getElementById(id)
-    const txt = document.getElementById(txtId)
-    if (el) el.checked = params[id]
-    if (txt) txt.textContent = params[id] ? 'ON' : 'OFF'
-  })
-}
-
 document.getElementById('btn-preset-save')?.addEventListener('click', savePreset)
 renderPresets()
 
 // ─── Audio-reactive mode ──────────────────────────────────────────────────
 
-let audioCtx = null, audioAnalyser = null, audioData = null
-let audioEnabled = false
-let _baseDriftAmp = params.driftAmp, _baseDriftSpeed = params.driftSpeed
+let audioCtx = null, audioAnalyser = null, audioData = null, audioStream = null
+let audioEnabled = false, audioStarting = false
 
 async function enableAudio() {
+  if (audioStarting) return
+  audioStarting = true
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+    audioStream   = stream
     audioCtx      = new AudioContext()
     const source  = audioCtx.createMediaStreamSource(stream)
     audioAnalyser = audioCtx.createAnalyser()
@@ -525,22 +577,23 @@ async function enableAudio() {
     source.connect(audioAnalyser)
     audioData     = new Uint8Array(audioAnalyser.frequencyBinCount)
     audioEnabled  = true
-    _baseDriftAmp   = params.driftAmp
-    _baseDriftSpeed = params.driftSpeed
     const btn = document.getElementById('btn-audio')
     if (btn) { btn.textContent = '⏹ AUDIO ON'; btn.classList.add('mode-active') }
   } catch {
     alert('Microphone access denied or unavailable.')
+  } finally {
+    audioStarting = false
   }
 }
 
 function disableAudio() {
   audioEnabled = false
+  // Stop the mic itself, not just the analyser, so the browser's mic indicator goes off
+  if (audioStream) { audioStream.getTracks().forEach(t => t.stop()); audioStream = null }
   if (audioCtx) { audioCtx.close(); audioCtx = null }
   audioAnalyser = null; audioData = null
-  params.driftAmp   = _baseDriftAmp
-  params.driftSpeed = _baseDriftSpeed
-  cloud.applyParam('driftAmp', _baseDriftAmp)
+  cloud.audioAmpMul = 1
+  cloud.audioSpeedMul = 1
   const btn = document.getElementById('btn-audio')
   if (btn) { btn.textContent = '▶ AUDIO'; btn.classList.remove('mode-active') }
 }
@@ -560,9 +613,10 @@ function tickAudio() {
   for (let i = trebStart; i < len; i++) treble += audioData[i]
   treble = treble / ((len - trebStart) * 255)  // 0–1
 
-  // Bass → driftAmp; treble → driftSpeed
-  params.driftAmp   = _baseDriftAmp   * (1 + bass   * 2.5)
-  params.driftSpeed = _baseDriftSpeed * (1 + treble  * 1.5)
+  // Bass → drift amplitude; treble → drift speed. Applied as multipliers so the
+  // sliders, presets and share links keep the user's own values.
+  cloud.audioAmpMul   = 1 + bass   * 2.5
+  cloud.audioSpeedMul = 1 + treble * 1.5
 }
 
 document.getElementById('btn-audio')?.addEventListener('click', () => {
@@ -583,6 +637,7 @@ function animate() {
   prevTime      = elapsed
 
   controls.update()
+  if (useOrtho) updatePointScale()
   tickAudio()
   updateGravityTarget()
   doRaycast()

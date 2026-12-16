@@ -1,61 +1,63 @@
 # Point Cloud Studio
 
-An interactive 3D point cloud visualizer built with [Three.js](https://threejs.org/) and [Vite](https://vitejs.dev/).
+An interactive 3D point cloud generator built with [Three.js](https://threejs.org/) and [Vite](https://vitejs.dev/). Live at **https://adworetzky.github.io/Point-cloud-studio/**.
 
 ## Features
 
-- **Perlin-noise geometry** — points are displaced by 3D Perlin noise to form organic, cloud-like shapes
-- **Live parameter controls** — adjust point count, cloud radius, noise scale/strength, and point size in real time
-- **Network connections** — edges are drawn between nearby points, with configurable max distance, opacity, and line width
-- **Drift animation** — the cloud slowly undulates over time; speed and amplitude are user-controllable
-- **Seed-based generation** — reproduce any cloud exactly by entering its seed value
-- **Screenshot export** — save a PNG of the current view with one click
-- **Orbit / pan / zoom** — standard Three.js OrbitControls for full 3D navigation
+- **Ten cloud styles**: Organic (Perlin noise sphere), Structural (procedural city scan), Image (height or density map from an uploaded picture), Crystal (BCC lattice), Terrain (heightfield with strata), Fractal (Sierpinski tetrahedron), Galaxy (spiral arms), Reaction-diffusion, Fluid (curl-noise streamlines) and L-system (branching tree)
+- **Color**: six themes (City, Cosmic, Bio, Heat, Mono, Sunset), plus a Positional mode that sweeps hue along Y, X, Z or radius
+- **Network lines** between nearby points, with distance and opacity controls. Distance scales with the cloud's size, and very dense settings are capped so the page stays responsive
+- **Animation**: drift (noise wander), auto-spin, and audio-reactive drift from the microphone
+- **Interaction**: hover a point to light up its neighbours, click a point to explode the cloud outward, Shift-drag to pull points toward the cursor
+- **Look**: bloom glow, scanline overlay, orthographic camera
+- **Seeds and sharing**: every cloud is reproducible from its seed; Share URL and Embed copy a link or iframe with all settings
+- **Presets**: save up to 12 named setups in the browser
+- **Export**: PNG screenshot (includes bloom and scanlines when on), PLY point cloud, STL (each point as a small cube, for Blender or 3D printing)
 
-## Getting Started
+## Controls
 
-### Prerequisites
+| Input | Action |
+|---|---|
+| Left-drag | Orbit |
+| Right-drag | Pan |
+| Scroll / pinch | Zoom |
+| Click a point | Explode from that point |
+| Shift + left-drag | Pull points toward the cursor |
+| `1`-`0` | Switch cloud style |
+| `R` | New random seed |
+| `C` | Screenshot |
+| `U` | Copy share URL |
+| `P` / `N` / `D` | Toggle auto-spin / network / drift |
+| `O` | Toggle orthographic camera |
+| `K` | Toggle scanlines |
+| `X` | Explode from center |
+| `/` | Show all shortcuts |
 
-- Node.js 20+
-- npm
+On phones, the ≡ button opens the controls as a bottom sheet.
 
-### Install & run
+The app needs WebGL. If the browser has it turned off, the page says so instead of showing a blank screen.
+
+## Getting started
+
+Requires Node.js 20+.
 
 ```bash
 npm install
-npm run dev
-```
-
-Then open `http://localhost:5173` in your browser.
-
-### Build for production
-
-```bash
-npm run build       # outputs to ./dist
-npm run preview     # serve the production build locally
+npm run dev       # http://localhost:5173/Point-cloud-studio/
+npm run build     # outputs to ./dist
+npm run preview   # serve the production build locally
 ```
 
 ## Deployment
 
-The project ships with a GitHub Actions workflow (`.github/workflows/deploy.yml`) that automatically builds and deploys to **GitHub Pages** on every push to `main`.
+`.github/workflows/deploy.yml` builds and publishes to GitHub Pages (the `gh-pages` branch) on every push to `Main`.
 
-## Controls
-
-| Control | Action |
-|---|---|
-| Left-drag | Orbit |
-| Right-drag / Middle-drag | Pan |
-| Scroll wheel | Zoom |
-| REGENERATE button | Rebuild the cloud with the current seed |
-| RND button | Pick a random seed and regenerate |
-| SCREENSHOT button | Download a PNG snapshot |
-
-## Tech Stack
+## Tech
 
 | Library | Version | Purpose |
 |---|---|---|
-| [Three.js](https://threejs.org/) | ^0.169 | 3D rendering |
-| [Vite](https://vitejs.dev/) | ^5.4 | Build tool & dev server |
+| [Three.js](https://threejs.org/) | ^0.169 | 3D rendering, OrbitControls, bloom post-processing |
+| [Vite](https://vitejs.dev/) | ^5.4 | Build tool and dev server |
 
 ## License
 

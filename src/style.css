@@ -38,6 +38,7 @@ html, body {
 
 #canvas {
   flex: 1;
+  min-width: 0;
   display: block;
   cursor: crosshair;
 }
@@ -691,3 +692,28 @@ input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; }
   border-top: 1px solid var(--border);
   padding-top: 10px;
 }
+
+/* ─── No-WebGL message ──────────────────────────────────────────────────── */
+
+#no-webgl {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.no-webgl-box {
+  max-width: 420px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  padding: 20px 22px;
+  color: var(--accent);
+  line-height: 1.6;
+}
+
+.no-webgl-box p { margin: 10px 0 0; color: var(--text, var(--accent)); }
+
+.no-webgl-title { letter-spacing: 0.12em; font-size: 11px; }

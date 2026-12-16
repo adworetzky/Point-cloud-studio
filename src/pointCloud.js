@@ -108,6 +108,9 @@ const LINE_FRAG = `
  * PointCloud — manages geometry, connections, drift, and hover.
  */
 export class PointCloud {
+  // Hard cap on connection lines — keeps dense settings from freezing the tab
+  static MAX_EDGES = 150000
+
   constructor(scene, params) {
     this.scene = scene
     this.params = params
@@ -138,6 +141,10 @@ export class PointCloud {
 
     // Hover
     this.hoveredIndex = -1
+
+    // Audio-reactive multipliers (set from main.js; 1 = no effect)
+    this.audioAmpMul   = 1
+    this.audioSpeedMul = 1
 
     // Gravity cursor (set from main.js, local-space THREE.Vector3 or null)
     this.gravityTarget  = null
@@ -196,6 +203,7 @@ export class PointCloud {
     }
 
     this.basePositions  = positions.slice()
+    this._basePointColors = colors.slice()   // untouched colors, restored after hover
     this.gravityPerturb = new Float32Array(p.pointCount * 3)
     this.explodeDisp    = null
     this.explodeVels    = null
@@ -646,7 +654,7 @@ export class PointCloud {
         ly * p.noiseScale + 7.3,
         lz * p.noiseScale + 7.3,
         3
-      ) * p.noiseStrength * a * 0.5
+      ) * p.noiseStrength * a * 1.5
 
       positions[i * 3]     = lx + ns
       positions[i * 3 + 1] = ly + ns * 0.7
@@ -752,7 +760,7 @@ export class PointCloud {
       // noiseStrength blurs the fractal — 0 = crisp Sierpinski, 1 = cloud-like
       const ns = this.noise.fbm3(
         cx * p.noiseScale, cy * p.noiseScale, cz * p.noiseScale, 3
-      ) * p.noiseStrength * R * 0.14
+      ) * p.noiseStrength * R * 0.30
 
       positions[i * 3]     = cx + ns
       positions[i * 3 + 1] = cy + ns * 0.8
@@ -809,7 +817,7 @@ export class PointCloud {
         // Arm turbulence — noiseStrength drives density wave ripple
         const ns = this.noise.fbm3(
           px * p.noiseScale, 0, pz * p.noiseScale, 3
-        ) * p.noiseStrength * R * 0.07
+        ) * p.noiseStrength * R * 0.18
         px += ns; pz += ns * 0.9
 
         brightness = 0.20 + (1 - r / R) * 0.68
@@ -1152,56 +1160,94 @@ export class PointCloud {
 
     if (!this.params.connectionsEnabled) {
       this.edgeCount = 0
+      this.edgesCapped = false
       return
     }
 
     const p        = this.params
     const pos      = this.pointsMesh.geometry.attributes.position.array
     const n        = this.pointCount
-    const maxDist  = p.connectionDist
-    const maxDist2 = maxDist * maxDist
+    // Distance is relative to a radius-30 cloud, so the network keeps the same
+    // density when the cloud is resized
+    let   maxDist  = Math.max(0.05, p.connectionDist * (p.cloudRadius / 30))
+    const maxEdges = PointCloud.MAX_EDGES
 
-    // Spatial hash grid — O(N) average vs O(N²) brute force
-    const cellSize = maxDist
-    const grid = new Map()
-    for (let i = 0; i < n; i++) {
-      const k = `${Math.floor(pos[i*3]/cellSize)},${Math.floor(pos[i*3+1]/cellSize)},${Math.floor(pos[i*3+2]/cellSize)}`
-      if (!grid.has(k)) grid.set(k, [])
-      grid.get(k).push(i)
-    }
-
-    const linePositions = []
-    const edgePairs     = []
-    const adjacency     = Array.from({ length: n }, () => [])
-    let   edgeIndex     = 0
-
-    for (let i = 0; i < n; i++) {
-      const ix = pos[i*3], iy = pos[i*3+1], iz = pos[i*3+2]
-      const cx = Math.floor(ix/cellSize), cy = Math.floor(iy/cellSize), cz = Math.floor(iz/cellSize)
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dz = -1; dz <= 1; dz++) {
-            const cell = grid.get(`${cx+dx},${cy+dy},${cz+dz}`)
-            if (!cell) continue
-            for (const j of cell) {
-              if (j <= i) continue
-              const ddx = pos[j*3]-ix, ddy = pos[j*3+1]-iy, ddz = pos[j*3+2]-iz
-              if (ddx*ddx + ddy*ddy + ddz*ddz < maxDist2) {
-                linePositions.push(ix, iy, iz, pos[j*3], pos[j*3+1], pos[j*3+2])
-                edgePairs.push(i, j)
-                adjacency[i].push(j)
-                adjacency[j].push(i)
-                edgeIndex++
+    // Collect edges within dist. Returns null (and the fraction of points scanned)
+    // if the edge cap is hit, so the caller can shrink the distance evenly instead
+    // of leaving the later points with no lines at all.
+    const gather = (dist) => {
+      const dist2    = dist * dist
+      const cellSize = dist
+      // Spatial hash grid — O(N) average vs O(N²) brute force
+      const grid = new Map()
+      for (let i = 0; i < n; i++) {
+        const k = `${Math.floor(pos[i*3]/cellSize)},${Math.floor(pos[i*3+1]/cellSize)},${Math.floor(pos[i*3+2]/cellSize)}`
+        if (!grid.has(k)) grid.set(k, [])
+        grid.get(k).push(i)
+      }
+      let pairs = new Int32Array(Math.min(maxEdges, 16384) * 2)
+      let count = 0
+      for (let i = 0; i < n; i++) {
+        const ix = pos[i*3], iy = pos[i*3+1], iz = pos[i*3+2]
+        const cx = Math.floor(ix/cellSize), cy = Math.floor(iy/cellSize), cz = Math.floor(iz/cellSize)
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dz = -1; dz <= 1; dz++) {
+              const cell = grid.get(`${cx+dx},${cy+dy},${cz+dz}`)
+              if (!cell) continue
+              for (const j of cell) {
+                if (j <= i) continue
+                const ddx = pos[j*3]-ix, ddy = pos[j*3+1]-iy, ddz = pos[j*3+2]-iz
+                if (ddx*ddx + ddy*ddy + ddz*ddz < dist2) {
+                  if (count >= maxEdges) return { pairs: null, scanned: Math.max(1, i) / n }
+                  if (count * 2 >= pairs.length) {
+                    const grown = new Int32Array(Math.min(maxEdges, pairs.length) * 2)
+                    grown.set(pairs)
+                    pairs = grown
+                  }
+                  pairs[count * 2]     = i
+                  pairs[count * 2 + 1] = j
+                  count++
+                }
               }
             }
           }
         }
       }
+      return { pairs: pairs.slice(0, count * 2), count }
+    }
+
+    let result = gather(maxDist)
+    let capped = false
+    for (let tries = 0; !result.pairs && tries < 6; tries++) {
+      // Edge count grows roughly with dist³: shrink to land under the cap
+      capped = true
+      const estimate = maxEdges / result.scanned
+      maxDist *= Math.cbrt(maxEdges / estimate) * 0.9
+      result = gather(maxDist)
+    }
+    if (!result.pairs) result = { pairs: new Int32Array(0), count: 0 }
+
+    const edgePairs = result.pairs
+    const edgeIndex = result.count
+    const adjacency = Array.from({ length: n }, () => [])
+    for (let e = 0; e < edgeIndex; e++) {
+      const i = edgePairs[e * 2], j = edgePairs[e * 2 + 1]
+      adjacency[i].push(j)
+      adjacency[j].push(i)
     }
 
     this.edgeCount  = edgeIndex
+    this.edgesCapped = capped
     this._adjacency = adjacency
-    this._edgePairs = new Int32Array(edgePairs)
+    this._edgePairs = edgePairs
+
+    const linePositions = new Float32Array(edgeIndex * 6)
+    for (let e = 0; e < edgeIndex; e++) {
+      const a = edgePairs[e * 2] * 3, b = edgePairs[e * 2 + 1] * 3
+      linePositions[e*6]   = pos[a];   linePositions[e*6+1] = pos[a+1]; linePositions[e*6+2] = pos[a+2]
+      linePositions[e*6+3] = pos[b];   linePositions[e*6+4] = pos[b+1]; linePositions[e*6+5] = pos[b+2]
+    }
 
     // Derive line vertex colors from the two endpoint point colors
     // This makes lines reflect both theme gradients and positional hue mode
@@ -1220,7 +1266,7 @@ export class PointCloud {
     }
 
     const geo = new THREE.BufferGeometry()
-    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(linePositions), 3))
+    geo.setAttribute('position', new THREE.BufferAttribute(linePositions, 3))
     geo.setAttribute('color',    new THREE.BufferAttribute(lineColors, 3))
 
     const mat = new THREE.ShaderMaterial({
@@ -1239,6 +1285,11 @@ export class PointCloud {
 
   update(time) {
     const p   = this.params
+    // Accumulate drift phase so speed changes (slider or audio) don't jump the noise
+    const dt = this._lastTime === undefined ? 0 : Math.max(0, Math.min(0.1, time - this._lastTime))
+    this._lastTime = time
+    this._driftPhase = (this._driftPhase || 0) + dt * p.driftSpeed * this.audioSpeedMul
+    const amp = p.driftAmp * this.audioAmpMul
     const pos  = this.pointsMesh.geometry.attributes.position
     const arr  = pos.array
     const base = this.basePositions
@@ -1246,12 +1297,12 @@ export class PointCloud {
 
     for (let i = 0; i < this.pointCount; i++) {
       const ox = off[i * 3], oy = off[i * 3 + 1], oz = off[i * 3 + 2]
-      const t  = time * p.driftSpeed
+      const t  = this._driftPhase
 
       if (p.driftEnabled) {
-        const dx = this.noise.noise3(ox + t, oy,     oz    ) * p.driftAmp
-        const dy = this.noise.noise3(ox,     oy + t, oz    ) * p.driftAmp
-        const dz = this.noise.noise3(ox,     oy,     oz + t) * p.driftAmp
+        const dx = this.noise.noise3(ox + t, oy,     oz    ) * amp
+        const dy = this.noise.noise3(ox,     oy + t, oz    ) * amp
+        const dz = this.noise.noise3(ox,     oy,     oz + t) * amp
         arr[i * 3]     = base[i * 3]     + dx
         arr[i * 3 + 1] = base[i * 3 + 1] + dy
         arr[i * 3 + 2] = base[i * 3 + 2] + dz
@@ -1370,8 +1421,7 @@ export class PointCloud {
     const hop1Color  = new THREE.Color(theme.conn)
     const hop2Color  = new THREE.Color(theme.conn).lerp(new THREE.Color(theme.dim), 0.45)
     const hop3Color  = new THREE.Color(theme.conn).lerp(new THREE.Color(theme.dim), 0.72)
-    const restColor  = new THREE.Color(theme.dim).lerp(new THREE.Color(theme.base), 0.08)
-    const baseColor  = new THREE.Color(theme.base).lerp(new THREE.Color(theme.dim), 0.5)
+    const baseCols   = this._basePointColors
 
     // BFS up to 3 hops using adjacency list
     // hopMap: pointIndex → hop distance (1, 2, or 3)
@@ -1395,21 +1445,31 @@ export class PointCloud {
       bfs(h2, 3)
     }
 
-    for (let i = 0; i < n; i++) {
-      let c
-      if (i === index) {
-        c = hoverColor
-      } else if (hopMap.has(i)) {
-        const hop = hopMap.get(i)
-        if      (hop === 1) c = hop1Color
-        else if (hop === 2) c = hop2Color
-        else                c = hop3Color
-      } else {
-        c = index >= 0 ? restColor : baseColor
+    if (index < 0) {
+      // No hover — restore the colors the style (and positional hue) baked
+      arr.set(baseCols)
+    } else {
+      for (let i = 0; i < n; i++) {
+        let c = null
+        if (i === index) {
+          c = hoverColor
+        } else if (hopMap.has(i)) {
+          const hop = hopMap.get(i)
+          if      (hop === 1) c = hop1Color
+          else if (hop === 2) c = hop2Color
+          else                c = hop3Color
+        }
+        if (c) {
+          arr[i * 3]     = c.r
+          arr[i * 3 + 1] = c.g
+          arr[i * 3 + 2] = c.b
+        } else {
+          // Dim the point's own color rather than replacing it
+          arr[i * 3]     = baseCols[i * 3]     * 0.35
+          arr[i * 3 + 1] = baseCols[i * 3 + 1] * 0.35
+          arr[i * 3 + 2] = baseCols[i * 3 + 2] * 0.35
+        }
       }
-      arr[i * 3]     = c.r
-      arr[i * 3 + 1] = c.g
-      arr[i * 3 + 2] = c.b
     }
 
     colors.needsUpdate = true
@@ -1524,6 +1584,7 @@ export class PointCloud {
     this._adjacency    = null
     this._edgePairs    = null
     this._lineBaseColors = null
+    this._basePointColors = null
   }
 
   // Full teardown including the scene group — call this before replacing the instance

@@ -6,7 +6,10 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
 
   // ─── Slider helper ──────────────────────────────────────────────────────
 
-  function bindSlider(id, key, decimals = 0, isRebuild = false) {
+  // isRebuild: debounce + full rebuild. liveDebounceMs: debounce a live (non-rebuild) update.
+  const sliderDecimals = {}
+  function bindSlider(id, key, decimals = 0, isRebuild = false, liveDebounceMs = 0) {
+    sliderDecimals[key] = decimals
     const input = document.getElementById(id)
     const display = document.getElementById(id + '-val')
     if (!input) return
@@ -24,6 +27,9 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
       if (isRebuild) {
         clearTimeout(debounceTimer)
         debounceTimer = setTimeout(onRebuild, 120)
+      } else if (liveDebounceMs > 0) {
+        clearTimeout(debounceTimer)
+        debounceTimer = setTimeout(() => onParamChange(key, params[key]), liveDebounceMs)
       } else {
         onParamChange(key, val)
       }
@@ -32,7 +38,9 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
 
   // ─── Toggle helper ──────────────────────────────────────────────────────
 
+  const toggles = []
   function bindToggle(id, key, textId, onText = 'ON', offText = 'OFF', isRebuild = false, controlsId = null) {
+    toggles.push({ id, key, textId, onText, offText, controlsId })
     const input = document.getElementById(id)
     const text  = document.getElementById(textId)
     const controls = controlsId ? document.getElementById(controlsId) : null
@@ -96,8 +104,8 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
     btn?.addEventListener('click', () => setCloudStyle(style))
   }
 
-  // Sync button active states + panels for URL-loaded params (no rebuild)
-  {
+  // Sync button active states + panels from params (URL load, preset load — no rebuild)
+  function syncStyleButtons() {
     const s = params.cloudStyle
     for (const [btn, st] of allStyleBtns) btn?.classList.toggle('mode-active', st === s)
     if (imageControls) imageControls.style.display = s === 'image' ? 'block' : 'none'
@@ -107,6 +115,7 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
       if (panel) panel.style.display = st === s ? '' : 'none'
     }
   }
+  syncStyleButtons()
 
   // ─── Image upload ────────────────────────────────────────────────────────
 
@@ -201,9 +210,8 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
   // ─── Connections ────────────────────────────────────────────────────────
 
   bindToggle('connectionsEnabled', 'connectionsEnabled', 'connections-toggle-text', 'ON', 'OFF', false, 'connections-controls')
-  bindSlider('connectionDist', 'connectionDist', 1, false)
+  bindSlider('connectionDist', 'connectionDist', 1, false, 120)
   bindSlider('lineOpacity',    'lineOpacity',    2, false)
-  bindSlider('lineWidth',      'lineWidth',      2, false)
 
   // ─── Drift ──────────────────────────────────────────────────────────────
 
@@ -228,12 +236,6 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
   // ─── Buttons ────────────────────────────────────────────────────────────
 
   document.getElementById('btn-regenerate')?.addEventListener('click', () => {
-    params.seed = Math.floor(Math.random() * 99999)
-    if (seedInput) seedInput.value = params.seed
-    onRebuild()
-  })
-
-  document.getElementById('btn-random-seed')?.addEventListener('click', () => {
     params.seed = Math.floor(Math.random() * 99999)
     if (seedInput) seedInput.value = params.seed
     onRebuild()
@@ -309,4 +311,46 @@ export function initUI(params, { onRebuild, onParamChange, onScreenshot, onShare
       timer = setTimeout(onRebuild, 120)
     })
   })
+
+  // ─── Full UI re-sync from params (used after loading a preset) ──────────
+
+  function sync() {
+    // Sliders
+    for (const [key, dec] of Object.entries(sliderDecimals)) {
+      const el  = document.getElementById(key)
+      const val = document.getElementById(key + '-val')
+      if (el)  el.value = params[key]
+      if (val) val.textContent = Number(params[key]).toFixed(dec)
+    }
+    for (const id of ['hueRange', 'hueOffset']) {
+      const el  = document.getElementById(id)
+      const val = document.getElementById(id + '-val')
+      if (el)  el.value = params[id]
+      if (val) val.textContent = params[id] + '°'
+    }
+    // Toggles (and the dimming of their control groups)
+    for (const t of toggles) {
+      const el   = document.getElementById(t.id)
+      const txt  = document.getElementById(t.textId)
+      const ctrl = t.controlsId ? document.getElementById(t.controlsId) : null
+      if (el)   el.checked = params[t.key]
+      if (txt)  txt.textContent = params[t.key] ? t.onText : t.offText
+      if (ctrl) ctrl.style.opacity = params[t.key] ? '1' : '0.35'
+    }
+    // Button groups and contextual panels
+    syncStyleButtons()
+    for (const [btn, t] of allThemeBtns)  btn?.classList.toggle('mode-active', t === params.colorTheme)
+    for (const [btn, m] of colorModeBtns) btn?.classList.toggle('mode-active', m === params.colorMode)
+    if (hueControls) hueControls.style.display = params.colorMode === 'positional' ? '' : 'none'
+    for (const [btn, a] of hueAxisBtns)   btn?.classList.toggle('mode-active', a === params.hueAxis)
+    mapmodeHeight?.classList.toggle('mode-active',  params.imageMapMode === 'height')
+    mapmodeDensity?.classList.toggle('mode-active', params.imageMapMode === 'density')
+    if (seedInput) seedInput.value = params.seed
+  }
+
+  // Map mode buttons also need syncing for URL-loaded params
+  mapmodeHeight?.classList.toggle('mode-active',  params.imageMapMode === 'height')
+  mapmodeDensity?.classList.toggle('mode-active', params.imageMapMode === 'density')
+
+  return { sync }
 }
